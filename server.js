@@ -1,4 +1,3 @@
-
 // LyricsFx relay server.
 // No packages needed: only Node.js 18 or newer.
 //
@@ -6,7 +5,9 @@
 //   1. A player proves who they are with their real Minecraft account (Mojang "hasJoined" check).
 //   2. The mod sends "what I wear" + "my friend list" every few seconds.
 //   3. The mod asks "what do these players near me wear?" and gets the answer back.
-// It never sees your Minecraft password or access token. Everything is kept in memory only.
+//   4. Chats between friends (works across servers), friend requests, and coin gifts from the owner.
+// It never sees your Minecraft password or access token.
+// Ranks, chats and coin gifts are saved in files next to this one (best effort: free hosts may wipe them on restart).
 
 'use strict';
 const http = require('http');
@@ -36,8 +37,14 @@ const ROLE_IDS = new Set(['admin', 'dev', 'mod', 'helper', 'tester', 'vip', 'you
 const MAX_ROLES = 500;
 const ROLES_FILE = process.env.ROLES_FILE || path_.join(__dirname, 'roles.json');
 const WING_RE = /^[a-z]{1,20}$/;
-const HAT_RE = /^([sm]|c)_[a-z0-9_]{1,40}$/;
-const PETS = new Set(['none', 'partridge', 'ghast', 'creeper', 'cannon', 'fox', 'llama', 'slingshot', 'pillager', 'witch']);
+const HAT_RE = /^[a-z]{1,3}_[a-z0-9_]{1,48}$/;      // s_top_hat, k_crown, l_oni_hat, sd_frog_a, ...
+const BACK_RE = /^[a-z]{1,3}_[a-z0-9_]{1,48}$/;     // k_inferno_main, l_end_backpack, ...
+const PETS = new Set(['none', 'partridge', 'ghast', 'creeper', 'cannon', 'fox', 'llama', 'slingshot', 'pillager', 'witch',
+  'dragon_fire', 'dragon_ice', 'dragon_air', 'dragon_earth', 'dragon_darkness', 'dragon_galaxy', 'dragon_light', 'dragon_nature']);
+const CHATS_FILE = process.env.CHATS_FILE || path_.join(__dirname, 'chats.json');
+const GIFTS_FILE = process.env.GIFTS_FILE || path_.join(__dirname, 'gifts.json');
+const KEEP_MESSAGES = 20000;   // newest chat messages kept in total
+const MAX_TEXT = 256;
 const VISIBILITY = new Set(['everyone', 'friends', 'nobody']);
 
 const challenges = new Map(); // serverId -> expires
@@ -90,7 +97,7 @@ function auth(req) {
 
 // ---- cleaning what players send us (never trust the mod) ----
 function cleanLook(look) {
-  if (!look || typeof look !== 'object') return { cape: null, mask: 0, pet: 'none', petRight: true, hat: 'none', wing: 'none' };
+  if (!look || typeof look !== 'object') return { cape: null, mask: 0, pet: 'none', petRight: true, hat: 'none', wing: 'none', back: 'none' };
   let cape = null;
   const c = look.cape;
   if (c && typeof c === 'object') {
@@ -111,6 +118,7 @@ function cleanLook(look) {
     petRight: look.petRight !== false,
     hat: typeof look.hat === 'string' && HAT_RE.test(look.hat) ? look.hat : 'none',
     wing: typeof look.wing === 'string' && WING_RE.test(look.wing) ? look.wing : 'none',
+    back: typeof look.back === 'string' && BACK_RE.test(look.back) ? look.back : 'none',
   };
 }
 
@@ -152,6 +160,42 @@ function roleList() {
   return [...roles].map(([uuid, v]) => ({ uuid, name: v.name, role: v.role }));
 }
 if (process.env.NO_ROLES_FILE !== '1') loadRoles();
+
+// ---- chats and coin gifts: saved in files (best effort) ----
+let messages = [];   // { id, from, to, text, time }
+let nextMsgId = 1;
+const reads = new Map();    // "reader>friend" -> the friend's messages up to this id were read
+const typing = new Map();   // "from|to" -> time
+let gifts = new Map();      // uuid -> [{ from, amount, time }]
+let chatsDirty = false, giftsDirty = false;
+function loadChats() {
+  try {
+    const j = JSON.parse(fs.readFileSync(CHATS_FILE, 'utf8'));
+    if (Array.isArray(j.messages)) messages = j.messages.filter(m => m && isUuid(m.from) && isUuid(m.to) && typeof m.text === 'string');
+    nextMsgId = Math.max(Number(j.nextId) || 1, ...messages.map(m => m.id + 1), 1);
+    for (const [k, v] of Object.entries(j.reads || {})) reads.set(k, Number(v) || 0);
+  } catch (e) { /* no file yet */ }
+  try {
+    const g = JSON.parse(fs.readFileSync(GIFTS_FILE, 'utf8'));
+    for (const [k, v] of Object.entries(g || {})) if (isUuid(k) && Array.isArray(v)) gifts.set(k, v);
+  } catch (e) { /* no file yet */ }
+}
+if (process.env.NO_ROLES_FILE !== '1') loadChats();
+setInterval(() => {   // save at most every 5 seconds
+  try {
+    if (chatsDirty) { chatsDirty = false; fs.writeFileSync(CHATS_FILE, JSON.stringify({ nextId: nextMsgId, messages, reads: Object.fromEntries(reads) })); }
+    if (giftsDirty) { giftsDirty = false; fs.writeFileSync(GIFTS_FILE, JSON.stringify(Object.fromEntries(gifts))); }
+  } catch (e) { /* read-only disk: fine */ }
+}, 5000).unref();
+const cleanText = (t) => String(t == null ? '' : t).replace(/[\u0000-\u001f\u007f\u00a7]/g, ' ').trim().slice(0, MAX_TEXT);
+// friends lists of players seen in the last 24 h: chat needs both to have added each other
+const friendsOf = (u) => { const p = players.get(u); return p ? p.friends : new Set(); };
+const mutual = (a, b) => friendsOf(a).has(b) && friendsOf(b).has(a);
+function limit(s, key, ms) {   // one call per "ms" for this player and this kind of call
+  const k = 'last_' + key;
+  if (now() - (s[k] || 0) < ms) throw new HttpError(429, 'slow_down');
+  s[k] = now();
+}
 
 function isOnline(p) { return p && now() - p.lastSeen < ONLINE_MS; }
 
@@ -200,7 +244,7 @@ async function handle(req, res) {
   const path = url.pathname;
 
   if (req.method === 'GET' && path === '/') {
-    return send(res, 200, { ok: true, name: 'LyricsFx relay', version: 4, offlineLogin: true, players: players.size, dev: DEV_MODE });
+    return send(res, 200, { ok: true, name: 'LyricsFx relay', version: 5, offlineLogin: true, chat: true, players: players.size, dev: DEV_MODE });
   }
 
   if (req.method === 'GET' && path === '/challenge') {
@@ -254,6 +298,9 @@ async function handle(req, res) {
     p.visibility = VISIBILITY.has(mine.visibility) ? mine.visibility : 'friends';
     p.look = cleanLook(mine.look);
     p.friends = cleanFriends(mine.friends);
+    p.friends.delete(s.uuid);
+    // which server I am on (only friends see it, and only if I allow it)
+    p.server = mine.showServer === false ? '' : cleanText(mine.server).slice(0, 64);
     // kill counter: never goes down, and can only grow a little per sync (a light anti-cheat)
     const rep = Number.isInteger(mine.kills) ? Math.max(0, Math.min(1000000, mine.kills)) : 0;
     if (p.kills === undefined) p.kills = rep;
@@ -290,6 +337,15 @@ async function handle(req, res) {
       };
       fr[u].kills = fr[u].mutual ? (t.kills || 0) : 0;
       fr[u].role = roleOf(u);
+      fr[u].server = fr[u].mutual && fr[u].online ? (t.server || '') : '';
+    }
+    // friend requests: players who added me, but I did not add them back yet
+    const requests = [];
+    for (const [u, t] of players) {
+      if (u !== s.uuid && t.friends.has(s.uuid) && !p.friends.has(u)) {
+        requests.push({ uuid: u, name: t.name, online: isOnline(t) });
+        if (requests.length >= 30) break;
+      }
     }
     // 4) ranks (shown in the tab list): of nearby players, tab list players, me and my friends
     const rl = {};
@@ -298,8 +354,10 @@ async function handle(req, res) {
       const rr = roleOf(u);
       if (rr) rl[u] = rr;
     }
-    const answer = { players: out, friends: fr, roles: rl };
+    const answer = { players: out, friends: fr, roles: rl, requests };
     if (isOwnerSession(s)) answer.roleList = roleList();
+    const g = gifts.get(s.uuid);   // coins the owner gave me
+    if (g && g.length) { answer.coinGifts = g; gifts.delete(s.uuid); giftsDirty = true; }
     return send(res, 200, answer);
   }
 
@@ -343,6 +401,83 @@ async function handle(req, res) {
     return send(res, 200, found);
   }
 
+  // ---- coins: only the owner can give them ----
+  if (req.method === 'POST' && path === '/coins/give') {
+    const s = auth(req);
+    if (!isOwnerSession(s)) throw new HttpError(403, 'owner_only');
+    limit(s, 'coins', 1000);
+    const b = await readJson(req);
+    if (!isUuid(b.uuid)) throw new HttpError(400, 'bad_player');
+    if (!Number.isInteger(b.amount) || b.amount < 1 || b.amount > 100000) throw new HttpError(400, 'bad_amount');
+    const list = gifts.get(b.uuid) || [];
+    list.push({ from: s.name, amount: b.amount, time: now() });
+    gifts.set(b.uuid, list.slice(-50));
+    giftsDirty = true;
+    return send(res, 200, { ok: true });
+  }
+
+  // ---- chat: only between friends who added each other ----
+  if (req.method === 'POST' && path === '/chat/send') {
+    const s = auth(req);
+    limit(s, 'chat', 300);
+    const b = await readJson(req);
+    const text = cleanText(b.text);
+    if (!isUuid(b.to) || !text) throw new HttpError(400, 'bad_message');
+    if (!mutual(s.uuid, b.to)) throw new HttpError(403, 'not_friends');
+    const m = { id: nextMsgId++, from: s.uuid, to: b.to, text, time: now() };
+    messages.push(m);
+    if (messages.length > KEEP_MESSAGES) messages.splice(0, messages.length - KEEP_MESSAGES);
+    typing.delete(s.uuid + '|' + b.to);
+    chatsDirty = true;
+    return send(res, 200, { message: m });
+  }
+
+  if (req.method === 'POST' && path === '/chat/poll') {
+    const s = auth(req);
+    limit(s, 'poll', 700);
+    const b = await readJson(req);
+    const since = Math.max(0, Number(b.since) || 0);
+    const out = [];
+    for (let i = messages.length - 1; i >= 0; i--) {   // newest first, stop at "since"
+      const m = messages[i];
+      if (m.id <= since) break;
+      if (m.from === s.uuid || m.to === s.uuid) out.push(m);
+      if (out.length >= 300) break;
+    }
+    out.reverse();
+    const t = now();
+    const typingNow = [];
+    for (const [k, v] of typing) {
+      const [from, to] = k.split('|');
+      if (to === s.uuid && t - v < 5000) typingNow.push(from);
+    }
+    const rd = {};
+    for (const f of friendsOf(s.uuid)) {
+      const r = reads.get(f + '>' + s.uuid);   // how far friend f has read MY messages
+      if (r) rd[f] = r;
+    }
+    return send(res, 200, { messages: out, typing: typingNow, reads: rd, now: t });
+  }
+
+  if (req.method === 'POST' && path === '/chat/typing') {
+    const s = auth(req);
+    limit(s, 'typing', 1500);
+    const b = await readJson(req);
+    if (isUuid(b.to) && mutual(s.uuid, b.to)) typing.set(s.uuid + '|' + b.to, now());
+    return send(res, 200, { ok: true });
+  }
+
+  if (req.method === 'POST' && path === '/chat/read') {
+    const s = auth(req);
+    limit(s, 'read', 500);
+    const b = await readJson(req);
+    if (!isUuid(b.with)) throw new HttpError(400, 'bad_player');
+    const key = s.uuid + '>' + b.with;
+    const upTo = Math.max(0, Number(b.upTo) || 0);
+    if ((reads.get(key) || 0) < upTo) { reads.set(key, upTo); chatsDirty = true; }
+    return send(res, 200, { ok: true });
+  }
+
   throw new HttpError(404, 'not_found');
 }
 
@@ -363,6 +498,7 @@ setInterval(() => {
   for (const [k, v] of players) if (t - v.lastSeen > FORGET_MS) players.delete(k);
   for (const [k, v] of loginsByIp) if (v.reset < t) loginsByIp.delete(k);
   for (const [k, v] of lookups) if (t - v.at > 60 * 60 * 1000) lookups.delete(k);
+  for (const [k, v] of typing) if (t - v > 10000) typing.delete(k);
 }, 60 * 1000).unref();
 
 if (require.main === module) {
