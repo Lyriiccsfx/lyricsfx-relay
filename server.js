@@ -43,6 +43,8 @@ const PETS = new Set(['none', 'partridge', 'ghast', 'creeper', 'cannon', 'fox', 
   'dragon_fire', 'dragon_ice', 'dragon_air', 'dragon_earth', 'dragon_darkness', 'dragon_galaxy', 'dragon_light', 'dragon_nature']);
 const CHATS_FILE = process.env.CHATS_FILE || path_.join(__dirname, 'chats.json');
 const GIFTS_FILE = process.env.GIFTS_FILE || path_.join(__dirname, 'gifts.json');
+const STATS_FILE = process.env.STATS_FILE || path_.join(__dirname, 'stats.json');
+const MAX_STATS = 50000;
 const KEEP_MESSAGES = 20000;   // newest chat messages kept in total
 const MAX_TEXT = 256;
 const VISIBILITY = new Set(['everyone', 'friends', 'nobody']);
@@ -53,6 +55,8 @@ const players = new Map();    // uuid -> { name, lastSeen, share, visibility, lo
 const loginsByIp = new Map(); // ip -> { count, reset }
 const lookups = new Map();    // name(lowercase) -> { uuid, name, at }
 const roles = new Map();      // uuid -> { role, name }   (given by the owner)
+const stats = new Map();      // uuid -> { name, kills, seen }   (for the leaderboard; kept even when the player is forgotten)
+let statsDirty = false;
 
 const now = () => Date.now();
 const isUuid = (s) => typeof s === 'string' && /^[0-9a-f]{32}$/.test(s);
@@ -181,10 +185,20 @@ function loadChats() {
   } catch (e) { /* no file yet */ }
 }
 if (process.env.NO_ROLES_FILE !== '1') loadChats();
+function loadStats() {
+  try {
+    const j = JSON.parse(fs.readFileSync(STATS_FILE, 'utf8'));
+    for (const [k, v] of Object.entries(j || {})) {
+      if (isUuid(k) && v && isName(v.name) && Number.isInteger(v.kills)) stats.set(k, { name: v.name, kills: Math.max(0, v.kills), seen: Number(v.seen) || 0 });
+    }
+  } catch (e) { /* no file yet */ }
+}
+if (process.env.NO_ROLES_FILE !== '1') loadStats();
 setInterval(() => {   // save at most every 5 seconds
   try {
     if (chatsDirty) { chatsDirty = false; fs.writeFileSync(CHATS_FILE, JSON.stringify({ nextId: nextMsgId, messages, reads: Object.fromEntries(reads) })); }
     if (giftsDirty) { giftsDirty = false; fs.writeFileSync(GIFTS_FILE, JSON.stringify(Object.fromEntries(gifts))); }
+    if (statsDirty) { statsDirty = false; fs.writeFileSync(STATS_FILE, JSON.stringify(Object.fromEntries(stats))); }
   } catch (e) { /* read-only disk: fine */ }
 }, 5000).unref();
 const cleanText = (t) => String(t == null ? '' : t).replace(/[\u0000-\u001f\u007f\u00a7]/g, ' ').trim().slice(0, MAX_TEXT);
@@ -244,7 +258,7 @@ async function handle(req, res) {
   const path = url.pathname;
 
   if (req.method === 'GET' && path === '/') {
-    return send(res, 200, { ok: true, name: 'LyricsFx relay', version: 5, offlineLogin: true, chat: true, players: players.size, dev: DEV_MODE });
+    return send(res, 200, { ok: true, name: 'LyricsFx relay', version: 6, offlineLogin: true, chat: true, leaderboard: true, players: players.size, dev: DEV_MODE });
   }
 
   if (req.method === 'GET' && path === '/challenge') {
@@ -303,9 +317,14 @@ async function handle(req, res) {
     p.server = mine.showServer === false ? '' : cleanText(mine.server).slice(0, 64);
     // kill counter: never goes down, and can only grow a little per sync (a light anti-cheat)
     const rep = Number.isInteger(mine.kills) ? Math.max(0, Math.min(1000000, mine.kills)) : 0;
-    if (p.kills === undefined) p.kills = rep;
+    const known = stats.get(s.uuid);
+    if (p.kills === undefined) p.kills = Math.max(rep, known ? known.kills : 0);   // after a restart: the saved count is kept
     else p.kills = Math.max(p.kills, Math.min(rep, p.kills + 20));
     players.set(s.uuid, p);
+    // the leaderboard list
+    if (!known || known.kills !== p.kills || known.name !== p.name || now() - known.seen > 60000) {
+      if (known || stats.size < MAX_STATS) { stats.set(s.uuid, { name: p.name, kills: p.kills, seen: now() }); statsDirty = true; }
+    }
 
     // the owner's mod keeps a copy of the ranks and gives it back after the server slept
     if (isOwnerSession(s) && Array.isArray(b.rolesBackup)) {
@@ -354,11 +373,30 @@ async function handle(req, res) {
       const rr = roleOf(u);
       if (rr) rl[u] = rr;
     }
-    const answer = { players: out, friends: fr, roles: rl, requests };
+    // 5) kill counts (for the kill rank icons in the tab list): of the players I asked about
+    const kl = {};
+    for (const u of query) {
+      if (!isUuid(u)) continue;
+      const t = players.get(u) || stats.get(u);
+      if (t && t.kills > 0) kl[u] = t.kills;
+    }
+    const answer = { players: out, friends: fr, roles: rl, requests, kills: kl };
     if (isOwnerSession(s)) answer.roleList = roleList();
     const g = gifts.get(s.uuid);   // coins the owner gave me
     if (g && g.length) { answer.coinGifts = g; gifts.delete(s.uuid); giftsDirty = true; }
     return send(res, 200, answer);
+  }
+
+  // the leaderboard of ALL LyricsFx players: the best 100, and where I am
+  if (req.method === 'POST' && path === '/leaderboard') {
+    const s = auth(req);
+    limit(s, 'board', 3000);
+    const all = [...stats].filter(([, v]) => v.kills > 0)
+      .sort((a, b) => b[1].kills - a[1].kills || a[1].name.localeCompare(b[1].name));
+    const top = all.slice(0, 100).map(([u, v]) => ({ uuid: u, name: v.name, kills: v.kills, role: roleOf(u), online: isOnline(players.get(u)) }));
+    const mineIdx = all.findIndex(([u]) => u === s.uuid);
+    const me = stats.get(s.uuid);
+    return send(res, 200, { top, total: all.length, me: { rank: mineIdx < 0 ? 0 : mineIdx + 1, kills: me ? me.kills : 0 } });
   }
 
   if (req.method === 'POST' && path === '/roles/set') {
