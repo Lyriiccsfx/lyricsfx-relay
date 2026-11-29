@@ -6,6 +6,7 @@
 //   2. The mod sends "what I wear" + "my friend list" every few seconds.
 //   3. The mod asks "what do these players near me wear?" and gets the answer back.
 //   4. Chats between friends (works across servers), friend requests, and coin gifts from the owner.
+//   5. (v7) Global chat for every LyricsFx player, and group chats with friends.
 // It never sees your Minecraft password or access token.
 // Ranks, chats and coin gifts are saved in files next to this one (best effort: free hosts may wipe them on restart).
 
@@ -44,6 +45,13 @@ const PETS = new Set(['none', 'partridge', 'ghast', 'creeper', 'cannon', 'fox', 
 const CHATS_FILE = process.env.CHATS_FILE || path_.join(__dirname, 'chats.json');
 const GIFTS_FILE = process.env.GIFTS_FILE || path_.join(__dirname, 'gifts.json');
 const STATS_FILE = process.env.STATS_FILE || path_.join(__dirname, 'stats.json');
+const GROUPS_FILE = process.env.GROUPS_FILE || path_.join(__dirname, 'groups.json');
+const GLOBAL_FILE = process.env.GLOBAL_FILE || path_.join(__dirname, 'global.json');
+const KEEP_GLOBAL = 300;       // newest global chat messages kept
+const MAX_GROUPS = 5000;       // groups in total
+const MAX_MY_GROUPS = 20;      // groups one player can be in
+const MAX_MEMBERS = 20;        // people in one group (with the owner)
+const STAFF = new Set(['owner', 'admin', 'mod']);   // may delete global chat messages
 const MAX_STATS = 50000;
 const KEEP_MESSAGES = 20000;   // newest chat messages kept in total
 const MAX_TEXT = 256;
@@ -175,7 +183,7 @@ let chatsDirty = false, giftsDirty = false;
 function loadChats() {
   try {
     const j = JSON.parse(fs.readFileSync(CHATS_FILE, 'utf8'));
-    if (Array.isArray(j.messages)) messages = j.messages.filter(m => m && isUuid(m.from) && isUuid(m.to) && typeof m.text === 'string');
+    if (Array.isArray(j.messages)) messages = j.messages.filter(m => m && isUuid(m.from) && (isUuid(m.to) || typeof m.group === 'string') && typeof m.text === 'string');
     nextMsgId = Math.max(Number(j.nextId) || 1, ...messages.map(m => m.id + 1), 1);
     for (const [k, v] of Object.entries(j.reads || {})) reads.set(k, Number(v) || 0);
   } catch (e) { /* no file yet */ }
@@ -194,6 +202,61 @@ function loadStats() {
   } catch (e) { /* no file yet */ }
 }
 if (process.env.NO_ROLES_FILE !== '1') loadStats();
+
+// ---- groups and the global chat (v7) ----
+const groups = new Map();      // id -> { id, name, owner, members: Map(uuid -> name), created }
+let nextGroupNo = 1;
+let globalMsgs = [];           // { id, from, name, role, verified, text, time }
+let nextGlobalId = 1;
+const globalDeleted = [];      // ids deleted by staff (the newest 100)
+let groupsDirty = false, globalDirty = false;
+function loadGroupsAndGlobal() {
+  try {
+    const j = JSON.parse(fs.readFileSync(GROUPS_FILE, 'utf8'));
+    for (const g of Array.isArray(j.groups) ? j.groups : []) {
+      if (!g || typeof g.id !== 'string' || !isUuid(g.owner) || !g.members) continue;
+      const members = new Map();
+      for (const [u, n] of Object.entries(g.members)) if (isUuid(u)) members.set(u, isName(n) ? n : '?');
+      if (members.size) groups.set(g.id, { id: g.id, name: cleanText(g.name).slice(0, 24) || 'Group', owner: g.owner, members, created: Number(g.created) || 0 });
+    }
+    nextGroupNo = Math.max(Number(j.next) || 1, 1);
+  } catch (e) { /* no file yet */ }
+  try {
+    const j = JSON.parse(fs.readFileSync(GLOBAL_FILE, 'utf8'));
+    if (Array.isArray(j.messages)) globalMsgs = j.messages.filter(m => m && isUuid(m.from) && typeof m.text === 'string').slice(-KEEP_GLOBAL);
+    nextGlobalId = Math.max(Number(j.nextId) || 1, ...globalMsgs.map(m => m.id + 1), 1);
+  } catch (e) { /* no file yet */ }
+}
+setInterval(() => {
+  try {
+    if (groupsDirty) {
+      groupsDirty = false;
+      const list = [...groups.values()].map(g => ({ id: g.id, name: g.name, owner: g.owner, created: g.created, members: Object.fromEntries(g.members) }));
+      fs.writeFileSync(GROUPS_FILE, JSON.stringify({ next: nextGroupNo, groups: list }));
+    }
+    if (globalDirty) { globalDirty = false; fs.writeFileSync(GLOBAL_FILE, JSON.stringify({ nextId: nextGlobalId, messages: globalMsgs })); }
+  } catch (e) { /* read-only disk: fine */ }
+}, 5000).unref();
+const myGroups = (u) => [...groups.values()].filter(g => g.members.has(u));
+function groupFor(s, id) {   // the group, only if I am in it
+  const g = typeof id === 'string' ? groups.get(id) : null;
+  if (!g || !g.members.has(s.uuid)) throw new HttpError(404, 'no_group');
+  return g;
+}
+function groupView(g) {
+  return {
+    id: g.id, name: g.name, owner: g.owner,
+    members: [...g.members].map(([u, n]) => {
+      const p = players.get(u);
+      return { uuid: u, name: p && p.name ? p.name : n, online: isOnline(p), role: roleOf(u) };
+    }),
+  };
+}
+function pushMessage(m) {
+  messages.push(m);
+  if (messages.length > KEEP_MESSAGES) messages.splice(0, messages.length - KEEP_MESSAGES);
+  chatsDirty = true;
+}
 setInterval(() => {   // save at most every 5 seconds
   try {
     if (chatsDirty) { chatsDirty = false; fs.writeFileSync(CHATS_FILE, JSON.stringify({ nextId: nextMsgId, messages, reads: Object.fromEntries(reads) })); }
@@ -202,6 +265,7 @@ setInterval(() => {   // save at most every 5 seconds
   } catch (e) { /* read-only disk: fine */ }
 }, 5000).unref();
 const cleanText = (t) => String(t == null ? '' : t).replace(/[\u0000-\u001f\u007f\u00a7]/g, ' ').trim().slice(0, MAX_TEXT);
+if (process.env.NO_ROLES_FILE !== '1') loadGroupsAndGlobal();   // (after cleanText exists)
 // friends lists of players seen in the last 24 h: chat needs both to have added each other
 const friendsOf = (u) => { const p = players.get(u); return p ? p.friends : new Set(); };
 const mutual = (a, b) => friendsOf(a).has(b) && friendsOf(b).has(a);
@@ -258,7 +322,7 @@ async function handle(req, res) {
   const path = url.pathname;
 
   if (req.method === 'GET' && path === '/') {
-    return send(res, 200, { ok: true, name: 'LyricsFx relay', version: 6, offlineLogin: true, chat: true, leaderboard: true, players: players.size, dev: DEV_MODE });
+    return send(res, 200, { ok: true, name: 'LyricsFx relay', version: 7, offlineLogin: true, chat: true, leaderboard: true, groups: true, globalChat: true, players: players.size, dev: DEV_MODE });
   }
 
   if (req.method === 'GET' && path === '/challenge') {
@@ -475,14 +539,29 @@ async function handle(req, res) {
     limit(s, 'poll', 700);
     const b = await readJson(req);
     const since = Math.max(0, Number(b.since) || 0);
+    const mine = myGroups(s.uuid);
+    const inGroup = new Set(mine.map(g => g.id));
     const out = [];
     for (let i = messages.length - 1; i >= 0; i--) {   // newest first, stop at "since"
       const m = messages[i];
       if (m.id <= since) break;
-      if (m.from === s.uuid || m.to === s.uuid) out.push(m);
+      if (m.group ? inGroup.has(m.group) : (m.from === s.uuid || m.to === s.uuid)) out.push(m);
       if (out.length >= 300) break;
     }
     out.reverse();
+    // global chat: only when the mod asks for it (globalSince >= 0). The first time: the newest 50.
+    let globalOut;
+    const gs = Number(b.globalSince);
+    if (Number.isFinite(gs) && gs >= 0) {
+      globalOut = [];
+      for (let i = globalMsgs.length - 1; i >= 0; i--) {
+        const m = globalMsgs[i];
+        if (m.id <= gs) break;
+        globalOut.push(m);
+        if (globalOut.length >= (gs === 0 ? 50 : 150)) break;
+      }
+      globalOut.reverse();
+    }
     const t = now();
     const typingNow = [];
     for (const [k, v] of typing) {
@@ -494,7 +573,15 @@ async function handle(req, res) {
       const r = reads.get(f + '>' + s.uuid);   // how far friend f has read MY messages
       if (r) rd[f] = r;
     }
-    return send(res, 200, { messages: out, typing: typingNow, reads: rd, now: t });
+    const answer = { messages: out, typing: typingNow, reads: rd, now: t, groups: mine.map(groupView) };
+    if (globalOut) {
+      answer.global = globalOut;
+      answer.globalDeleted = globalDeleted;
+      let on = 0;
+      for (const p of players.values()) if (isOnline(p)) on++;
+      answer.globalOnline = on;
+    }
+    return send(res, 200, answer);
   }
 
   if (req.method === 'POST' && path === '/chat/typing') {
@@ -514,6 +601,130 @@ async function handle(req, res) {
     const upTo = Math.max(0, Number(b.upTo) || 0);
     if ((reads.get(key) || 0) < upTo) { reads.set(key, upTo); chatsDirty = true; }
     return send(res, 200, { ok: true });
+  }
+
+  // ---- global chat: every LyricsFx player ----
+  if (req.method === 'POST' && path === '/global/send') {
+    const s = auth(req);
+    limit(s, 'global', 2000);   // one message every 2 seconds
+    const b = await readJson(req);
+    const text = cleanText(b.text).slice(0, 200);
+    if (!text) throw new HttpError(400, 'bad_message');
+    const m = { id: nextGlobalId++, from: s.uuid, name: s.name, role: roleOf(s.uuid), verified: s.verified !== false, text, time: now() };
+    globalMsgs.push(m);
+    if (globalMsgs.length > KEEP_GLOBAL) globalMsgs.splice(0, globalMsgs.length - KEEP_GLOBAL);
+    globalDirty = true;
+    return send(res, 200, { message: m });
+  }
+
+  if (req.method === 'POST' && path === '/global/delete') {
+    const s = auth(req);
+    if (!(isOwnerSession(s) || STAFF.has(roleOf(s.uuid)))) throw new HttpError(403, 'staff_only');
+    const b = await readJson(req);
+    const id = Number(b.id);
+    const i = globalMsgs.findIndex(m => m.id === id);
+    if (i >= 0) {
+      globalMsgs.splice(i, 1);
+      globalDeleted.push(id);
+      if (globalDeleted.length > 100) globalDeleted.splice(0, globalDeleted.length - 100);
+      globalDirty = true;
+    }
+    return send(res, 200, { ok: true });
+  }
+
+  // ---- group chats: made by a player, with friends who added them back ----
+  if (req.method === 'POST' && path === '/group/create') {
+    const s = auth(req);
+    limit(s, 'group', 1000);
+    const b = await readJson(req);
+    const name = cleanText(b.name).slice(0, 24) || 'Group';
+    if (myGroups(s.uuid).length >= MAX_MY_GROUPS) throw new HttpError(400, 'too_many_groups');
+    if (groups.size >= MAX_GROUPS) throw new HttpError(503, 'busy');
+    const members = new Map([[s.uuid, s.name]]);
+    for (const u of Array.isArray(b.members) ? b.members : []) {
+      if (!isUuid(u) || u === s.uuid || !mutual(s.uuid, u)) continue;
+      const p = players.get(u);
+      members.set(u, p && p.name ? p.name : '?');
+      if (members.size >= MAX_MEMBERS) break;
+    }
+    if (members.size < 2) throw new HttpError(400, 'need_friends');
+    const g = { id: 'g' + (nextGroupNo++) + crypto.randomBytes(3).toString('hex'), name, owner: s.uuid, members, created: now() };
+    groups.set(g.id, g);
+    groupsDirty = true;
+    pushMessage({ id: nextMsgId++, from: s.uuid, name: s.name, group: g.id, text: '★ ' + s.name + ' made the group "' + name + '"', time: now(), system: true });
+    return send(res, 200, { group: groupView(g) });
+  }
+
+  if (req.method === 'POST' && path === '/group/add') {
+    const s = auth(req);
+    limit(s, 'group', 1000);
+    const b = await readJson(req);
+    const g = groupFor(s, b.group);
+    if (!isUuid(b.uuid) || !mutual(s.uuid, b.uuid)) throw new HttpError(403, 'not_friends');
+    if (g.members.has(b.uuid)) return send(res, 200, { group: groupView(g) });
+    if (g.members.size >= MAX_MEMBERS) throw new HttpError(400, 'group_full');
+    if (myGroups(b.uuid).length >= MAX_MY_GROUPS) throw new HttpError(400, 'too_many_groups');
+    const p = players.get(b.uuid);
+    const nm = p && p.name ? p.name : '?';
+    g.members.set(b.uuid, nm);
+    groupsDirty = true;
+    pushMessage({ id: nextMsgId++, from: s.uuid, name: s.name, group: g.id, text: '+ ' + s.name + ' added ' + nm, time: now(), system: true });
+    return send(res, 200, { group: groupView(g) });
+  }
+
+  if (req.method === 'POST' && path === '/group/kick') {
+    const s = auth(req);
+    limit(s, 'group', 1000);
+    const b = await readJson(req);
+    const g = groupFor(s, b.group);
+    if (g.owner !== s.uuid) throw new HttpError(403, 'owner_only');
+    if (!isUuid(b.uuid) || b.uuid === s.uuid || !g.members.has(b.uuid)) throw new HttpError(400, 'bad_player');
+    const nm = g.members.get(b.uuid);
+    g.members.delete(b.uuid);
+    groupsDirty = true;
+    pushMessage({ id: nextMsgId++, from: s.uuid, name: s.name, group: g.id, text: '- ' + s.name + ' removed ' + nm, time: now(), system: true });
+    return send(res, 200, { group: groupView(g) });
+  }
+
+  if (req.method === 'POST' && path === '/group/leave') {
+    const s = auth(req);
+    limit(s, 'group', 1000);
+    const b = await readJson(req);
+    const g = groupFor(s, b.group);
+    g.members.delete(s.uuid);
+    if (g.members.size === 0) groups.delete(g.id);
+    else {
+      if (g.owner === s.uuid) g.owner = g.members.keys().next().value;   // the next person runs the group
+      pushMessage({ id: nextMsgId++, from: s.uuid, name: s.name, group: g.id, text: '- ' + s.name + ' left the group', time: now(), system: true });
+    }
+    groupsDirty = true;
+    return send(res, 200, { ok: true });
+  }
+
+  if (req.method === 'POST' && path === '/group/rename') {
+    const s = auth(req);
+    limit(s, 'group', 1000);
+    const b = await readJson(req);
+    const g = groupFor(s, b.group);
+    const name = cleanText(b.name).slice(0, 24);
+    if (!name) throw new HttpError(400, 'bad_name');
+    g.name = name;
+    groupsDirty = true;
+    pushMessage({ id: nextMsgId++, from: s.uuid, name: s.name, group: g.id, text: '✎ ' + s.name + ' renamed the group to "' + name + '"', time: now(), system: true });
+    return send(res, 200, { group: groupView(g) });
+  }
+
+  if (req.method === 'POST' && path === '/group/send') {
+    const s = auth(req);
+    limit(s, 'chat', 300);
+    const b = await readJson(req);
+    const g = groupFor(s, b.group);
+    const text = cleanText(b.text);
+    if (!text) throw new HttpError(400, 'bad_message');
+    g.members.set(s.uuid, s.name);
+    const m = { id: nextMsgId++, from: s.uuid, name: s.name, group: g.id, text, time: now() };
+    pushMessage(m);
+    return send(res, 200, { message: m });
   }
 
   throw new HttpError(404, 'not_found');
