@@ -7,6 +7,14 @@
 //   3. The mod asks "what do these players near me wear?" and gets the answer back.
 //   4. Chats between friends (works across servers), friend requests, and coin gifts from the owner.
 //   5. (v7) Global chat for every LyricsFx player, and group chats with friends.
+//   6. (v8) Keys: when KEY_SECRET is set on the server, only players with a key from the owner can use LyricsFx.
+//
+// ---- KEYS (v8) ----
+// A key looks like LYFX-ABCD-EFGH-JKLM-NPQR. The last 8 letters are a signature made with KEY_SECRET,
+// so the server can check a key without a list (keys keep working even when Render forgets its files).
+// Set KEY_SECRET on Render: Environment -> Add Environment Variable -> KEY_SECRET = a long random text (32+ letters).
+// Never change it later: every key made with the old secret stops working.
+// REQUIRE_KEY=0 turns the key check off without removing the secret.
 // It never sees your Minecraft password or access token.
 // Ranks, chats and coin gifts are saved in files next to this one (best effort: free hosts may wipe them on restart).
 
@@ -48,6 +56,11 @@ const STATS_FILE = process.env.STATS_FILE || path_.join(__dirname, 'stats.json')
 const GROUPS_FILE = process.env.GROUPS_FILE || path_.join(__dirname, 'groups.json');
 const GLOBAL_FILE = process.env.GLOBAL_FILE || path_.join(__dirname, 'global.json');
 const KEEP_GLOBAL = 300;       // newest global chat messages kept
+const KEYS_FILE = process.env.KEYS_FILE || path_.join(__dirname, 'keys.json');
+const KEY_SECRET = String(process.env.KEY_SECRET || '');
+const KEYS_ON = KEY_SECRET.length >= 16 && process.env.REQUIRE_KEY !== '0';
+const KEY_ABC = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';   // no I, O, 0, 1 (they look alike)
+const MAX_KEYS = 20000;
 const MAX_GROUPS = 5000;       // groups in total
 const MAX_MY_GROUPS = 20;      // groups one player can be in
 const MAX_MEMBERS = 20;        // people in one group (with the owner)
@@ -104,6 +117,7 @@ function auth(req) {
   const token = h.startsWith('Bearer ') ? h.slice(7) : '';
   const s = sessions.get(token);
   if (!s || s.expires < now()) throw new HttpError(401, 'login_needed');
+  if (KEYS_ON && !s.licensed) throw new HttpError(402, 'key_required');   // no key: nothing works
   return s;
 }
 
@@ -266,6 +280,81 @@ setInterval(() => {   // save at most every 5 seconds
 }, 5000).unref();
 const cleanText = (t) => String(t == null ? '' : t).replace(/[\u0000-\u001f\u007f\u00a7]/g, ' ').trim().slice(0, MAX_TEXT);
 if (process.env.NO_ROLES_FILE !== '1') loadGroupsAndGlobal();   // (after cleanText exists)
+
+// ---- keys (v8) ----
+const keyInfo = new Map();   // code -> { note, made, uuid, name, usedAt }
+const revokedKeys = new Set(String(process.env.REVOKED_KEYS || '').split(/[\s,]+/).map(k => normKey(k)).filter(Boolean));
+let keysDirty = false;
+function letters(buf) { let o = ''; for (const b of buf) o += KEY_ABC[b & 31]; return o; }
+function keySig(body) { return letters(crypto.createHmac('sha256', KEY_SECRET).update('lyfx:' + body).digest().subarray(0, 8)); }
+function makeKey() {
+  const body = letters(crypto.randomBytes(8));
+  const all = body + keySig(body);
+  return 'LYFX-' + all.match(/.{4}/g).join('-');
+}
+// "lyfx abcd-efgh..." -> "LYFX-ABCD-EFGH-JKLM-NPQR", or '' when it does not even look like a key
+function normKey(raw) {
+  let t = String(raw == null ? '' : raw).toUpperCase().replace(/[^A-Z0-9]/g, '');
+  if (t.startsWith('LYFX')) t = t.slice(4);
+  if (t.length !== 16) return '';
+  for (const c of t) if (!KEY_ABC.includes(c)) return '';
+  return 'LYFX-' + t.match(/.{4}/g).join('-');
+}
+function validKey(code) {
+  if (!code || !KEY_SECRET) return false;
+  const t = code.replace(/-/g, '').slice(4);
+  const a = Buffer.from(keySig(t.slice(0, 8))), b = Buffer.from(t.slice(8));
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+function loadKeys() {
+  try {
+    const j = JSON.parse(fs.readFileSync(KEYS_FILE, 'utf8'));
+    for (const [k, v] of Object.entries(j.keys || {})) {
+      const code = normKey(k);
+      if (code && v && typeof v === 'object') keyInfo.set(code, { note: cleanText(v.note).slice(0, 40), made: Number(v.made) || 0, uuid: isUuid(v.uuid) ? v.uuid : null, name: isName(v.name) ? v.name : null, usedAt: Number(v.usedAt) || 0 });
+    }
+    for (const k of Array.isArray(j.revoked) ? j.revoked : []) { const c = normKey(k); if (c) revokedKeys.add(c); }
+  } catch (e) { /* no file yet */ }
+}
+if (process.env.NO_ROLES_FILE !== '1') loadKeys();
+setInterval(() => {
+  if (!keysDirty) return;
+  keysDirty = false;
+  try { fs.writeFileSync(KEYS_FILE, JSON.stringify({ keys: Object.fromEntries(keyInfo), revoked: [...revokedKeys] })); } catch (e) { /* read-only disk */ }
+}, 5000).unref();
+// Checks the key a player sent at login. Gives { licensed, code, error }.
+function checkLogin(who, verified, raw) {
+  if (!KEYS_ON) return { licensed: true, code: null, error: null };
+  if (verified && who.name.toLowerCase() === OWNER_NAME) return { licensed: true, code: null, error: null };   // the owner needs no key
+  const code = normKey(raw);
+  if (!code) return { licensed: false, code: null, error: raw ? 'bad' : 'missing' };
+  if (!validKey(code)) return { licensed: false, code: null, error: 'bad' };
+  if (revokedKeys.has(code)) return { licensed: false, code: null, error: 'revoked' };
+  const info = keyInfo.get(code) || { note: '', made: 0, uuid: null, name: null, usedAt: 0 };
+  if (info.uuid && info.uuid !== who.uuid) return { licensed: false, code: null, error: 'used' };   // one key = one account
+  if (!info.uuid || info.name !== who.name) {
+    if (!keyInfo.has(code) && keyInfo.size >= MAX_KEYS) return { licensed: true, code, error: null };
+    info.uuid = who.uuid; info.name = who.name; info.usedAt = info.usedAt || now();
+    keyInfo.set(code, info);
+    keysDirty = true;
+  }
+  return { licensed: true, code, error: null };
+}
+function restoreKeys(list) {
+  for (const e of list.slice(0, MAX_KEYS)) {
+    const code = normKey(e && e.key);
+    if (!code || !validKey(code)) continue;
+    if (e.revoked === true && !revokedKeys.has(code)) { revokedKeys.add(code); keysDirty = true; }
+    if (!keyInfo.has(code) && keyInfo.size < MAX_KEYS) {
+      keyInfo.set(code, { note: cleanText(e.note).slice(0, 40), made: Number(e.made) || 0, uuid: isUuid(e.uuid) ? e.uuid : null, name: isName(e.name) ? e.name : null, usedAt: Number(e.usedAt) || 0 });
+      keysDirty = true;
+    }
+  }
+}
+function keyView(code) {
+  const i = keyInfo.get(code) || {};
+  return { key: code, note: i.note || '', made: i.made || 0, uuid: i.uuid || null, name: i.name || null, usedAt: i.usedAt || 0, revoked: revokedKeys.has(code) };
+}
 // friends lists of players seen in the last 24 h: chat needs both to have added each other
 const friendsOf = (u) => { const p = players.get(u); return p ? p.friends : new Set(); };
 const mutual = (a, b) => friendsOf(a).has(b) && friendsOf(b).has(a);
@@ -322,7 +411,7 @@ async function handle(req, res) {
   const path = url.pathname;
 
   if (req.method === 'GET' && path === '/') {
-    return send(res, 200, { ok: true, name: 'LyricsFx relay', version: 7, offlineLogin: true, chat: true, leaderboard: true, groups: true, globalChat: true, players: players.size, dev: DEV_MODE });
+    return send(res, 200, { ok: true, name: 'LyricsFx relay', version: 8, offlineLogin: true, chat: true, leaderboard: true, groups: true, globalChat: true, keys: KEYS_ON, players: players.size, dev: DEV_MODE });
   }
 
   if (req.method === 'GET' && path === '/challenge') {
@@ -355,9 +444,10 @@ async function handle(req, res) {
     } else who = await mojangHasJoined(b.name, b.serverId);
     if (!who) throw new HttpError(401, 'minecraft_login_failed');
 
+    const lic = checkLogin(who, verified, b.key);
     const token = crypto.randomBytes(24).toString('hex');
-    sessions.set(token, { uuid: who.uuid, name: who.name, verified, expires: now() + SESSION_MS, lastSync: 0 });
-    return send(res, 200, { token, uuid: who.uuid, name: who.name, verified });
+    sessions.set(token, { uuid: who.uuid, name: who.name, verified, expires: now() + SESSION_MS, lastSync: 0, licensed: lic.licensed, key: lic.code });
+    return send(res, 200, { token, uuid: who.uuid, name: who.name, verified, keysRequired: KEYS_ON, licensed: lic.licensed, keyError: lic.error });
   }
 
   if (req.method === 'POST' && path === '/sync') {
@@ -389,6 +479,9 @@ async function handle(req, res) {
     if (!known || known.kills !== p.kills || known.name !== p.name || now() - known.seen > 60000) {
       if (known || stats.size < MAX_STATS) { stats.set(s.uuid, { name: p.name, kills: p.kills, seen: now() }); statsDirty = true; }
     }
+
+    // the owner's mod keeps a copy of the keys (who uses which, which are turned off) and gives it back after the server slept
+    if (isOwnerSession(s) && Array.isArray(b.keysBackup)) restoreKeys(b.keysBackup);
 
     // the owner's mod keeps a copy of the ranks and gives it back after the server slept
     if (isOwnerSession(s) && Array.isArray(b.rolesBackup)) {
@@ -601,6 +694,46 @@ async function handle(req, res) {
     const upTo = Math.max(0, Number(b.upTo) || 0);
     if ((reads.get(key) || 0) < upTo) { reads.set(key, upTo); chatsDirty = true; }
     return send(res, 200, { ok: true });
+  }
+
+  // ---- keys (owner only): make, list, turn off, free ----
+  if (req.method === 'POST' && path.startsWith('/keys/')) {
+    const s = auth(req);
+    if (!isOwnerSession(s)) throw new HttpError(403, 'owner_only');
+    if (!KEY_SECRET) throw new HttpError(409, 'no_key_secret');
+    const b = await readJson(req);
+    if (path === '/keys/create') {
+      limit(s, 'keys', 1000);
+      const count = Math.max(1, Math.min(50, Number(b.count) || 1));
+      const note = cleanText(b.note).slice(0, 40);
+      const out = [];
+      for (let i = 0; i < count; i++) {
+        const code = makeKey();
+        if (keyInfo.size < MAX_KEYS) keyInfo.set(code, { note, made: now(), uuid: null, name: null, usedAt: 0 });
+        out.push(keyView(code));
+      }
+      keysDirty = true;
+      return send(res, 200, { keys: out, keysOn: KEYS_ON });
+    }
+    if (path === '/keys/list') {
+      if (Array.isArray(b.backup)) restoreKeys(b.backup);
+      const list = [...keyInfo.keys()].map(keyView).sort((x, y) => (y.made || 0) - (x.made || 0)).slice(0, 2000);
+      return send(res, 200, { keys: list, keysOn: KEYS_ON });
+    }
+    const code = normKey(b.key);
+    if (!code || !validKey(code)) throw new HttpError(400, 'bad_key');
+    if (path === '/keys/revoke') {   // turn a key off: whoever uses it loses access at once
+      revokedKeys.add(code);
+      for (const v of sessions.values()) if (v.key === code) v.licensed = false;
+    } else if (path === '/keys/restore') {   // turn it on again
+      revokedKeys.delete(code);
+    } else if (path === '/keys/unbind') {    // free it, so another account can use it
+      const i = keyInfo.get(code);
+      if (i) { i.uuid = null; i.name = null; i.usedAt = 0; }
+      for (const v of sessions.values()) if (v.key === code) v.licensed = false;
+    } else throw new HttpError(404, 'not_found');
+    keysDirty = true;
+    return send(res, 200, { key: keyView(code) });
   }
 
   // ---- global chat: every LyricsFx player ----
