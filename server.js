@@ -7,6 +7,7 @@
 //   3. The mod asks "what do these players near me wear?" and gets the answer back.
 //   4. Chats between friends (works across servers), friend requests, and coin gifts from the owner.
 //   5. (v7) Global chat for every LyricsFx player, and group chats with friends.
+//   7. (v9) Auras: the particle aura you wear is shared with other players.
 //   6. (v8) Keys: when KEY_SECRET is set on the server, only players with a key from the owner can use LyricsFx.
 //
 // ---- KEYS (v8) ----
@@ -46,6 +47,7 @@ const ROLE_IDS = new Set(['admin', 'dev', 'mod', 'helper', 'tester', 'vip', 'you
 const MAX_ROLES = 500;
 const ROLES_FILE = process.env.ROLES_FILE || path_.join(__dirname, 'roles.json');
 const WING_RE = /^[a-z]{1,20}$/;
+const AURA_RE = /^[a-z_]{1,24}$/;   // flame_ring, soul_spiral, ... (v9)
 const HAT_RE = /^[a-z]{1,3}_[a-z0-9_]{1,48}$/;      // s_top_hat, k_crown, l_oni_hat, sd_frog_a, ...
 const BACK_RE = /^[a-z]{1,3}_[a-z0-9_]{1,48}$/;     // k_inferno_main, l_end_backpack, ...
 const PETS = new Set(['none', 'partridge', 'ghast', 'creeper', 'cannon', 'fox', 'llama', 'slingshot', 'pillager', 'witch',
@@ -123,7 +125,7 @@ function auth(req) {
 
 // ---- cleaning what players send us (never trust the mod) ----
 function cleanLook(look) {
-  if (!look || typeof look !== 'object') return { cape: null, mask: 0, pet: 'none', petRight: true, hat: 'none', wing: 'none', back: 'none' };
+  if (!look || typeof look !== 'object') return { cape: null, mask: 0, pet: 'none', petRight: true, hat: 'none', wing: 'none', back: 'none', aura: 'none' };
   let cape = null;
   const c = look.cape;
   if (c && typeof c === 'object') {
@@ -145,6 +147,7 @@ function cleanLook(look) {
     hat: typeof look.hat === 'string' && HAT_RE.test(look.hat) ? look.hat : 'none',
     wing: typeof look.wing === 'string' && WING_RE.test(look.wing) ? look.wing : 'none',
     back: typeof look.back === 'string' && BACK_RE.test(look.back) ? look.back : 'none',
+    aura: typeof look.aura === 'string' && AURA_RE.test(look.aura) ? look.aura : 'none',
   };
 }
 
@@ -411,7 +414,7 @@ async function handle(req, res) {
   const path = url.pathname;
 
   if (req.method === 'GET' && path === '/') {
-    return send(res, 200, { ok: true, name: 'LyricsFx relay', version: 8, offlineLogin: true, chat: true, leaderboard: true, groups: true, globalChat: true, keys: KEYS_ON, players: players.size, dev: DEV_MODE });
+    return send(res, 200, { ok: true, name: 'LyricsFx relay', version: 9, auras: true, offlineLogin: true, chat: true, leaderboard: true, groups: true, globalChat: true, keys: KEYS_ON, players: players.size, dev: DEV_MODE });
   }
 
   if (req.method === 'GET' && path === '/challenge') {
