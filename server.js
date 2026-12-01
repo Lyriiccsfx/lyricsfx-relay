@@ -8,7 +8,7 @@
 //   4. Chats between friends (works across servers), friend requests, and coin gifts from the owner.
 //   5. (v7) Global chat for every LyricsFx player, and group chats with friends.
 //   7. (v9) Auras: the particle aura you wear is shared with other players.
-//   8. (v10) New ranks: trial, ultimate, elite, ruby, platinum, pro, player.
+//   8. (v10) New ranks: trial, ultimate, elite, ruby, platinum, pro, player. Old ranks dev, tester, vip, youtuber, builder removed.
 //   6. (v8) Keys: when KEY_SECRET is set on the server, only players with a key from the owner can use LyricsFx.
 //
 // ---- KEYS (v8) ----
@@ -44,8 +44,7 @@ const PATTERNS = new Set(['SOLID', 'FADE', 'LINES', 'BARS', 'CHECK', 'DIAMOND'])
 // the owner of the mod gets a tag everywhere (decided by the verified Minecraft name)
 const OWNER_NAME = 'lyriiccs';
 // ranks the owner can give (the owner rank itself is automatic and cannot be given)
-const ROLE_IDS = new Set(['admin', 'dev', 'mod', 'helper', 'tester', 'vip', 'youtuber', 'builder',
-  'trial', 'ultimate', 'elite', 'ruby', 'platinum', 'pro', 'player']);   // (v10) new rank prefixes
+const ROLE_IDS = new Set(['admin', 'mod', 'helper', 'trial', 'ultimate', 'elite', 'ruby', 'platinum', 'pro', 'player']);   // (v10) only the new rank prefixes
 const MAX_ROLES = 500;
 const ROLES_FILE = process.env.ROLES_FILE || path_.join(__dirname, 'roles.json');
 const WING_RE = /^[a-z]{1,20}$/;
