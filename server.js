@@ -8,6 +8,7 @@
 //   4. Chats between friends (works across servers), friend requests, and coin gifts from the owner.
 //   5. (v7) Global chat for every LyricsFx player, and group chats with friends.
 //   7. (v9) Auras: the particle aura you wear is shared with other players.
+//   9. (v11) Permissions: the owner can let players skip the case opening animation.
 //   8. (v10) New ranks: trial, ultimate, elite, ruby, platinum, pro, player. Old ranks dev, tester, vip, youtuber, builder removed.
 //   6. (v8) Keys: when KEY_SECRET is set on the server, only players with a key from the owner can use LyricsFx.
 //
@@ -47,6 +48,8 @@ const OWNER_NAME = 'lyriiccs';
 const ROLE_IDS = new Set(['admin', 'mod', 'helper', 'trial', 'ultimate', 'elite', 'ruby', 'platinum', 'pro', 'player']);   // (v10) only the new rank prefixes
 const MAX_ROLES = 500;
 const ROLES_FILE = process.env.ROLES_FILE || path_.join(__dirname, 'roles.json');
+const PERM_IDS = new Set(['skip']);   // (v11) things the owner can allow: skip = skip the case opening animation
+const PERMS_FILE = process.env.PERMS_FILE || path_.join(__dirname, 'perms.json');
 const WING_RE = /^[a-z]{1,20}$/;
 const AURA_RE = /^[a-z_]{1,24}$/;   // flame_ring, soul_spiral, ... (v9)
 const HAT_RE = /^[a-z]{1,3}_[a-z0-9_]{1,48}$/;      // s_top_hat, k_crown, l_oni_hat, sd_frog_a, ...
@@ -190,6 +193,40 @@ function roleList() {
   return [...roles].map(([uuid, v]) => ({ uuid, name: v.name, role: v.role }));
 }
 if (process.env.NO_ROLES_FILE !== '1') loadRoles();
+
+// ---- permissions (v11): given by the owner, saved in a file and backed up by the owner's mod ----
+const perms = new Map();   // uuid -> { name, perms: Set }
+function addPerms(uuid, name, list) {
+  const ok = (Array.isArray(list) ? list : []).filter(p => PERM_IDS.has(p));
+  if (!isUuid(uuid) || !isName(name) || !ok.length) return false;
+  if (!perms.has(uuid) && perms.size >= MAX_ROLES) return false;
+  const e = perms.get(uuid) || { name, perms: new Set() };
+  let changed = !perms.has(uuid);
+  for (const p of ok) if (!e.perms.has(p)) { e.perms.add(p); changed = true; }
+  e.name = name;
+  perms.set(uuid, e);
+  return changed;
+}
+function loadPerms() {
+  try {
+    const j = JSON.parse(fs.readFileSync(PERMS_FILE, 'utf8'));
+    for (const e of Array.isArray(j) ? j : []) if (e) addPerms(e.uuid, e.name, e.perms);
+  } catch (e) { /* no file yet */ }
+}
+function savePerms() {
+  try {
+    fs.writeFileSync(PERMS_FILE, JSON.stringify(permList()));
+  } catch (e) { /* read-only disk: fine, the owner's mod keeps a copy */ }
+}
+function permList() {
+  return [...perms].map(([uuid, v]) => ({ uuid, name: v.name, perms: [...v.perms] }));
+}
+function permsOf(uuid) {
+  if (roleOf(uuid) === 'owner') return [...PERM_IDS];   // the owner can do everything
+  const e = perms.get(uuid);
+  return e ? [...e.perms] : [];
+}
+if (process.env.NO_ROLES_FILE !== '1') loadPerms();
 
 // ---- chats and coin gifts: saved in files (best effort) ----
 let messages = [];   // { id, from, to, text, time }
@@ -415,7 +452,7 @@ async function handle(req, res) {
   const path = url.pathname;
 
   if (req.method === 'GET' && path === '/') {
-    return send(res, 200, { ok: true, name: 'LyricsFx relay', version: 10, auras: true, newRanks: true, offlineLogin: true, chat: true, leaderboard: true, groups: true, globalChat: true, keys: KEYS_ON, players: players.size, dev: DEV_MODE });
+    return send(res, 200, { ok: true, name: 'LyricsFx relay', version: 11, auras: true, newRanks: true, perms: true, offlineLogin: true, chat: true, leaderboard: true, groups: true, globalChat: true, keys: KEYS_ON, players: players.size, dev: DEV_MODE });
   }
 
   if (req.method === 'GET' && path === '/challenge') {
@@ -497,6 +534,15 @@ async function handle(req, res) {
       if (changed) saveRoles();
     }
 
+    // the owner's mod keeps a copy of the permissions too (v11)
+    if (isOwnerSession(s) && Array.isArray(b.permsBackup)) {
+      let changed = false;
+      for (const e of b.permsBackup.slice(0, MAX_ROLES)) {
+        if (e && !perms.has(e.uuid) && addPerms(e.uuid, e.name, e.perms)) changed = true;
+      }
+      if (changed) savePerms();
+    }
+
     // 2) what do the players near me wear?
     const out = {};
     const query = Array.isArray(b.query) ? b.query.slice(0, MAX_QUERY) : [];
@@ -543,6 +589,8 @@ async function handle(req, res) {
     }
     const answer = { players: out, friends: fr, roles: rl, requests, kills: kl };
     if (isOwnerSession(s)) answer.roleList = roleList();
+    answer.perms = permsOf(s.uuid);                          // (v11) what I am allowed to do
+    if (isOwnerSession(s)) answer.permList = permList();
     const g = gifts.get(s.uuid);   // coins the owner gave me
     if (g && g.length) { answer.coinGifts = g; gifts.delete(s.uuid); giftsDirty = true; }
     return send(res, 200, answer);
@@ -575,6 +623,24 @@ async function handle(req, res) {
     }
     saveRoles();
     return send(res, 200, { ok: true, roleList: roleList() });
+  }
+
+  // (v11) owner only: give or take a permission. { uuid, name, perm: 'skip', on: true / false }
+  if (req.method === 'POST' && path === '/perms/set') {
+    const s = auth(req);
+    if (!isOwnerSession(s)) throw new HttpError(403, 'owner_only');
+    const b = await readJson(req);
+    if (!isUuid(b.uuid) || !isName(b.name)) throw new HttpError(400, 'bad_player');
+    if (!PERM_IDS.has(b.perm)) throw new HttpError(400, 'bad_perm');
+    if (b.on) {
+      if (!perms.has(b.uuid) && perms.size >= MAX_ROLES) throw new HttpError(400, 'too_many');
+      addPerms(b.uuid, b.name, [b.perm]);
+    } else {
+      const e = perms.get(b.uuid);
+      if (e) { e.perms.delete(b.perm); if (!e.perms.size) perms.delete(b.uuid); }
+    }
+    savePerms();
+    return send(res, 200, { ok: true, permList: permList() });
   }
 
   if (req.method === 'POST' && path === '/lookup') {
