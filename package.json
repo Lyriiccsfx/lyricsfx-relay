@@ -1,14 +1,17 @@
 {
   "name": "lyricsfx-relay",
-  "version": "1.0.0",
-  "description": "Small relay server so LyricsFx players can see each other's cosmetics",
+  "version": "1.8.0",
+  "description": "LyricsFx relay server + lyriiccsFx Discord bot (keys, tickets, levels)",
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
     "test": "node test.js"
   },
   "engines": {
-    "node": ">=18"
+    "node": ">=20"
   },
-  "license": "MIT"
+  "license": "MIT",
+  "dependencies": {
+    "discord.js": "^14.28.1"
+  }
 }
