@@ -11,6 +11,9 @@
 //   9. (v11) Permissions: the owner can let players skip the case opening animation.
 //   8. (v10) New ranks: trial, ultimate, elite, ruby, platinum, pro, player. Old ranks dev, tester, vip, youtuber, builder removed.
 //   6. (v8) Keys: when KEY_SECRET is set on the server, only players with a key from the owner can use LyricsFx.
+//  10. (v12) Discord keys: the Discord bot (bot.js, runs inside this server when DISCORD_TOKEN is set) gives keys
+//      in a "Key" ticket. A key works for the accounts written in the ticket (1 main + up to 4 more = max 5).
+//      The owner sees in game which accounts use a key (and who is online with it), and can turn it off or delete it.
 //
 // ---- KEYS (v8) ----
 // A key looks like LYFX-ABCD-EFGH-JKLM-NPQR. The last 8 letters are a signature made with KEY_SECRET,
@@ -67,6 +70,7 @@ const KEY_SECRET = String(process.env.KEY_SECRET || '');
 const KEYS_ON = KEY_SECRET.length >= 16 && process.env.REQUIRE_KEY !== '0';
 const KEY_ABC = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';   // no I, O, 0, 1 (they look alike)
 const MAX_KEYS = 20000;
+const MAX_KEY_ACCOUNTS = 5;   // (v12) a Discord key works for at most 5 Minecraft accounts
 const MAX_GROUPS = 5000;       // groups in total
 const MAX_MY_GROUPS = 20;      // groups one player can be in
 const MAX_MEMBERS = 20;        // people in one group (with the owner)
@@ -322,10 +326,21 @@ setInterval(() => {   // save at most every 5 seconds
 const cleanText = (t) => String(t == null ? '' : t).replace(/[\u0000-\u001f\u007f\u00a7]/g, ' ').trim().slice(0, MAX_TEXT);
 if (process.env.NO_ROLES_FILE !== '1') loadGroupsAndGlobal();   // (after cleanText exists)
 
-// ---- keys (v8) ----
-const keyInfo = new Map();   // code -> { note, made, uuid, name, usedAt }
+// ---- keys (v8, v12) ----
+// code -> { note, made, uuid, name, usedAt,             (v8: a key for one account, tied at its first login)
+//           names: ['Main', 'Alt1', ...],             (v12: the accounts this key is for; empty = the old one-account kind)
+//           discordId, discordTag,                    (v12: who got it in Discord)
+//           accounts: { lowercase name: { uuid, name, at } },   (v12: which of those accounts logged in, and when)
+//           deleted }                                 (v12: deleted by the owner: never works again)
+const keyInfo = new Map();
 const revokedKeys = new Set(String(process.env.REVOKED_KEYS || '').split(/[\s,]+/).map(k => normKey(k)).filter(Boolean));
 let keysDirty = false;
+let keysVersion = 0;                       // goes up on every change (the bot uses it to know when to save)
+const keyEvents = new (require('events'))();   // 'revoke' | 'restore' | 'unbind' | 'delete' -> the bot can tell Discord
+// The bot loads the saved keys from Discord when the server starts. Until then, a key we do not know yet
+// still lets you in, but is not tied to your account (so nothing gets tied wrong before the list is back).
+let keysReady = !(process.env.DISCORD_TOKEN || process.env.TOKEN);
+function markKeys() { keysDirty = true; keysVersion++; }
 function letters(buf) { let o = ''; for (const b of buf) o += KEY_ABC[b & 31]; return o; }
 function keySig(body) { return letters(crypto.createHmac('sha256', KEY_SECRET).update('lyfx:' + body).digest().subarray(0, 8)); }
 function makeKey() {
@@ -347,12 +362,35 @@ function validKey(code) {
   const a = Buffer.from(keySig(t.slice(0, 8))), b = Buffer.from(t.slice(8));
   return a.length === b.length && crypto.timingSafeEqual(a, b);
 }
+const isMcName = (s) => typeof s === 'string' && /^[A-Za-z0-9_]{3,16}$/.test(s);
+// a clean key record from anything (a file, a backup, the owner's mod)
+function cleanKeyRecord(v) {
+  v = v && typeof v === 'object' ? v : {};
+  const names = [];
+  for (const n of Array.isArray(v.names) ? v.names : []) {
+    if (isMcName(n) && !names.some(x => x.toLowerCase() === n.toLowerCase()) && names.length < MAX_KEY_ACCOUNTS) names.push(n);
+  }
+  const accounts = {};
+  const src = v.accounts && typeof v.accounts === 'object' ? v.accounts : {};
+  for (const [k, a] of Object.entries(src)) {
+    if (!a || typeof a !== 'object' || !isMcName(a.name) || k !== a.name.toLowerCase()) continue;
+    accounts[k] = { uuid: isUuid(a.uuid) ? a.uuid : null, name: a.name, at: Number(a.at) || 0 };
+  }
+  return {
+    note: cleanText(v.note).slice(0, 40), made: Number(v.made) || 0,
+    uuid: isUuid(v.uuid) ? v.uuid : null, name: isName(v.name) ? v.name : null, usedAt: Number(v.usedAt) || 0,
+    names, accounts,
+    discordId: /^\d{5,25}$/.test(String(v.discordId || '')) ? String(v.discordId) : null,
+    discordTag: cleanText(v.discordTag).slice(0, 40) || null,
+    deleted: v.deleted === true,
+  };
+}
 function loadKeys() {
   try {
     const j = JSON.parse(fs.readFileSync(KEYS_FILE, 'utf8'));
     for (const [k, v] of Object.entries(j.keys || {})) {
       const code = normKey(k);
-      if (code && v && typeof v === 'object') keyInfo.set(code, { note: cleanText(v.note).slice(0, 40), made: Number(v.made) || 0, uuid: isUuid(v.uuid) ? v.uuid : null, name: isName(v.name) ? v.name : null, usedAt: Number(v.usedAt) || 0 });
+      if (code && v && typeof v === 'object') keyInfo.set(code, cleanKeyRecord(v));
     }
     for (const k of Array.isArray(j.revoked) ? j.revoked : []) { const c = normKey(k); if (c) revokedKeys.add(c); }
   } catch (e) { /* no file yet */ }
@@ -371,31 +409,165 @@ function checkLogin(who, verified, raw) {
   if (!code) return { licensed: false, code: null, error: raw ? 'bad' : 'missing' };
   if (!validKey(code)) return { licensed: false, code: null, error: 'bad' };
   if (revokedKeys.has(code)) return { licensed: false, code: null, error: 'revoked' };
-  const info = keyInfo.get(code) || { note: '', made: 0, uuid: null, name: null, usedAt: 0 };
+  let info = keyInfo.get(code);
+  if (!info && !keysReady) return { licensed: true, code, error: null };   // the saved list is still loading
+  if (info && info.deleted) return { licensed: false, code: null, error: 'revoked' };
+  // (v12) a Discord key: only the accounts written in the ticket may use it
+  if (info && info.names.length) {
+    const low = who.name.toLowerCase();
+    if (!info.names.some(n => n.toLowerCase() === low)) return { licensed: false, code: null, error: 'not_listed' };
+    const acc = info.accounts[low];
+    if (acc && acc.uuid && acc.uuid !== who.uuid) return { licensed: false, code: null, error: 'used' };   // same name, another account
+    if (!acc || acc.uuid !== who.uuid || acc.name !== who.name || now() - acc.at > 10 * 60 * 1000) {
+      info.accounts[low] = { uuid: who.uuid, name: who.name, at: now() };
+      markKeys();
+    }
+    return { licensed: true, code, error: null };
+  }
+  // (v8) the old kind: tied to the first account that uses it
+  info = info || cleanKeyRecord({});
   if (info.uuid && info.uuid !== who.uuid) return { licensed: false, code: null, error: 'used' };   // one key = one account
   if (!info.uuid || info.name !== who.name) {
     if (!keyInfo.has(code) && keyInfo.size >= MAX_KEYS) return { licensed: true, code, error: null };
     info.uuid = who.uuid; info.name = who.name; info.usedAt = info.usedAt || now();
     keyInfo.set(code, info);
-    keysDirty = true;
+    markKeys();
   }
   return { licensed: true, code, error: null };
 }
+// the owner's mod gives back its copy of the keys (only keys we do not know get added)
 function restoreKeys(list) {
   for (const e of list.slice(0, MAX_KEYS)) {
     const code = normKey(e && e.key);
     if (!code || !validKey(code)) continue;
-    if (e.revoked === true && !revokedKeys.has(code)) { revokedKeys.add(code); keysDirty = true; }
+    if ((e.revoked === true || e.deleted === true) && !revokedKeys.has(code)) { revokedKeys.add(code); markKeys(); }
     if (!keyInfo.has(code) && keyInfo.size < MAX_KEYS) {
-      keyInfo.set(code, { note: cleanText(e.note).slice(0, 40), made: Number(e.made) || 0, uuid: isUuid(e.uuid) ? e.uuid : null, name: isName(e.name) ? e.name : null, usedAt: Number(e.usedAt) || 0 });
-      keysDirty = true;
+      const rec = cleanKeyRecord(e);
+      // the mod sends the accounts as a list
+      if (Array.isArray(e.accounts)) for (const a of e.accounts.slice(0, MAX_KEY_ACCOUNTS)) {
+        if (a && isMcName(a.name)) rec.accounts[a.name.toLowerCase()] = { uuid: isUuid(a.uuid) ? a.uuid : null, name: a.name, at: Number(a.at) || 0 };
+      }
+      if (typeof e.discord === 'string' && !rec.discordTag) rec.discordTag = cleanText(e.discord).slice(0, 40) || null;
+      keyInfo.set(code, rec);
+      markKeys();
     }
   }
 }
-function keyView(code) {
-  const i = keyInfo.get(code) || {};
-  return { key: code, note: i.note || '', made: i.made || 0, uuid: i.uuid || null, name: i.name || null, usedAt: i.usedAt || 0, revoked: revokedKeys.has(code) };
+// which accounts are playing with this key right now
+function onlineWithKey(code) {
+  const out = new Set();
+  for (const v of sessions.values()) {
+    if (v.key === code && v.licensed && now() - (v.lastSync || 0) < ONLINE_MS) out.add(v.name.toLowerCase());
+  }
+  return out;
 }
+function keyView(code) {
+  const i = keyInfo.get(code) || cleanKeyRecord({});
+  const online = onlineWithKey(code);
+  const accounts = Object.values(i.accounts).map(a => ({ name: a.name, uuid: a.uuid, at: a.at, online: online.has(a.name.toLowerCase()) }));
+  if (!i.names.length && i.uuid) accounts.push({ name: i.name || '?', uuid: i.uuid, at: i.usedAt, online: online.has(String(i.name || '').toLowerCase()) });
+  return {
+    key: code, note: i.note || '', made: i.made || 0, uuid: i.uuid || null, name: i.name || null, usedAt: i.usedAt || 0,
+    revoked: revokedKeys.has(code), deleted: !!i.deleted,
+    names: i.names, discordId: i.discordId, discordTag: i.discordTag, accounts,
+  };
+}
+// throws everyone using this key out (they see the key screen again)
+function kickKey(code, onlyNames) {
+  for (const v of sessions.values()) {
+    if (v.key !== code) continue;
+    if (onlyNames && onlyNames.has(v.name.toLowerCase())) continue;
+    v.licensed = false;
+  }
+}
+
+// ---- (v12) what the Discord bot may do with keys ----
+const keysApi = {
+  events: keyEvents,
+  enabled: () => KEYS_ON,
+  version: () => keysVersion,
+  ready() { keysReady = true; },
+  // everything about the keys, for the backup in Discord
+  snapshot: () => ({ keys: Object.fromEntries(keyInfo), revoked: [...revokedKeys] }),
+  // puts a backup back (keys we already know keep what they have, and get what they were missing)
+  restore(snap) {
+    if (!snap || typeof snap !== 'object') return;
+    for (const [k, v] of Object.entries(snap.keys || {})) {
+      const code = normKey(k);
+      if (!code || !validKey(code)) continue;
+      const rec = cleanKeyRecord(v);
+      const have = keyInfo.get(code);
+      if (!have) { if (keyInfo.size < MAX_KEYS) keyInfo.set(code, rec); continue; }
+      if (!have.names.length && rec.names.length) have.names = rec.names;
+      if (!have.discordId && rec.discordId) { have.discordId = rec.discordId; have.discordTag = rec.discordTag; }
+      if (!have.note && rec.note) have.note = rec.note;
+      if (!have.made && rec.made) have.made = rec.made;
+      if (rec.deleted) have.deleted = true;
+      for (const [n, a] of Object.entries(rec.accounts)) if (!have.accounts[n] || (have.accounts[n].at || 0) < (a.at || 0)) have.accounts[n] = a;
+      if (!have.uuid && rec.uuid) { have.uuid = rec.uuid; have.name = rec.name; have.usedAt = rec.usedAt; }
+    }
+    for (const k of Array.isArray(snap.revoked) ? snap.revoked : []) { const c = normKey(k); if (c) revokedKeys.add(c); }
+    markKeys();
+  },
+  view: (code) => (keyInfo.has(code) ? keyView(code) : null),
+  normKey,
+  isMcName,
+  maxAccounts: MAX_KEY_ACCOUNTS,
+  // the key a Discord user already has (not deleted), or null
+  byDiscord(discordId) {
+    for (const [code, i] of keyInfo) if (i.discordId === String(discordId) && !i.deleted) return keyView(code);
+    return null;
+  },
+  // the key (not deleted) that already has this Minecraft name, or null
+  byName(name) {
+    const low = String(name || '').toLowerCase();
+    for (const [code, i] of keyInfo) {
+      if (i.deleted || revokedKeys.has(code)) continue;
+      if (i.names.some(n => n.toLowerCase() === low)) return keyView(code);
+      if (!i.names.length && i.name && i.name.toLowerCase() === low) return keyView(code);
+    }
+    return null;
+  },
+  // a new key for these accounts (names: the main account first)
+  create({ discordId, discordTag, names }) {
+    if (!KEY_SECRET) throw new Error('no_key_secret');
+    const rec = cleanKeyRecord({ names, discordId, discordTag, note: 'Discord: ' + (discordTag || discordId), made: now() });
+    if (!rec.names.length) throw new Error('no_names');
+    const code = makeKey();
+    keyInfo.set(code, rec);
+    markKeys();
+    return keyView(code);
+  },
+  // changes which accounts a key is for (the same key stays)
+  setNames(code, names) {
+    const i = keyInfo.get(code);
+    if (!i) return null;
+    const rec = cleanKeyRecord({ names });
+    if (!rec.names.length) return null;
+    i.names = rec.names;
+    const keep = new Set(i.names.map(n => n.toLowerCase()));
+    for (const n of Object.keys(i.accounts)) if (!keep.has(n)) delete i.accounts[n];
+    kickKey(code, keep);   // an account that was taken off the key stops working at once
+    markKeys();
+    return keyView(code);
+  },
+  setRevoked(code, off) {
+    if (!keyInfo.has(code) && !validKey(code)) return null;
+    if (off) { revokedKeys.add(code); kickKey(code); } else revokedKeys.delete(code);
+    markKeys();
+    return keyView(code);
+  },
+  remove(code) {
+    const i = keyInfo.get(code);
+    if (!i) return null;
+    i.deleted = true;
+    revokedKeys.add(code);
+    kickKey(code);
+    markKeys();
+    return keyView(code);
+  },
+  list: (all) => [...keyInfo.keys()].map(keyView).filter(v => all || !v.deleted),
+};
 // friends lists of players seen in the last 24 h: chat needs both to have added each other
 const friendsOf = (u) => { const p = players.get(u); return p ? p.friends : new Set(); };
 const mutual = (a, b) => friendsOf(a).has(b) && friendsOf(b).has(a);
@@ -452,7 +624,7 @@ async function handle(req, res) {
   const path = url.pathname;
 
   if (req.method === 'GET' && path === '/') {
-    return send(res, 200, { ok: true, name: 'LyricsFx relay', version: 11, auras: true, newRanks: true, perms: true, offlineLogin: true, chat: true, leaderboard: true, groups: true, globalChat: true, keys: KEYS_ON, players: players.size, dev: DEV_MODE });
+    return send(res, 200, { ok: true, name: 'LyricsFx relay', version: 12, discordKeys: !!(process.env.DISCORD_TOKEN || process.env.TOKEN), auras: true, newRanks: true, perms: true, offlineLogin: true, chat: true, leaderboard: true, groups: true, globalChat: true, keys: KEYS_ON, players: players.size, dev: DEV_MODE });
   }
 
   if (req.method === 'GET' && path === '/challenge') {
@@ -779,31 +951,39 @@ async function handle(req, res) {
       const out = [];
       for (let i = 0; i < count; i++) {
         const code = makeKey();
-        if (keyInfo.size < MAX_KEYS) keyInfo.set(code, { note, made: now(), uuid: null, name: null, usedAt: 0 });
+        if (keyInfo.size < MAX_KEYS) keyInfo.set(code, cleanKeyRecord({ note, made: now() }));
         out.push(keyView(code));
       }
-      keysDirty = true;
+      markKeys();
       return send(res, 200, { keys: out, keysOn: KEYS_ON });
     }
     if (path === '/keys/list') {
       if (Array.isArray(b.backup)) restoreKeys(b.backup);
-      const list = [...keyInfo.keys()].map(keyView).sort((x, y) => (y.made || 0) - (x.made || 0)).slice(0, 2000);
-      return send(res, 200, { keys: list, keysOn: KEYS_ON });
+      const list = keysApi.list(b.all === true).sort((x, y) => (y.made || 0) - (x.made || 0)).slice(0, 2000);
+      return send(res, 200, { keys: list, keysOn: KEYS_ON, v: 12 });
     }
     const code = normKey(b.key);
     if (!code || !validKey(code)) throw new HttpError(400, 'bad_key');
+    let view;
     if (path === '/keys/revoke') {   // turn a key off: whoever uses it loses access at once
-      revokedKeys.add(code);
-      for (const v of sessions.values()) if (v.key === code) v.licensed = false;
+      view = keysApi.setRevoked(code, true);
+      keyEvents.emit('revoke', view);
     } else if (path === '/keys/restore') {   // turn it on again
-      revokedKeys.delete(code);
-    } else if (path === '/keys/unbind') {    // free it, so another account can use it
+      view = keysApi.setRevoked(code, false);
+      keyEvents.emit('restore', view);
+    } else if (path === '/keys/unbind') {    // free it: forget which accounts used it
       const i = keyInfo.get(code);
-      if (i) { i.uuid = null; i.name = null; i.usedAt = 0; }
-      for (const v of sessions.values()) if (v.key === code) v.licensed = false;
+      if (i) { i.uuid = null; i.name = null; i.usedAt = 0; i.accounts = {}; }
+      kickKey(code);
+      markKeys();
+      view = keyView(code);
+      keyEvents.emit('unbind', view);
+    } else if (path === '/keys/delete') {    // (v12) delete for ever: it never works again
+      view = keysApi.remove(code) || keyView(code);
+      revokedKeys.add(code);
+      keyEvents.emit('delete', view);
     } else throw new HttpError(404, 'not_found');
-    keysDirty = true;
-    return send(res, 200, { key: keyView(code) });
+    return send(res, 200, { key: view });
   }
 
   // ---- global chat: every LyricsFx player ----
@@ -955,5 +1135,10 @@ setInterval(() => {
 
 if (require.main === module) {
   server.listen(PORT, () => console.log(`LyricsFx relay running on port ${PORT}` + (DEV_MODE ? ' (DEV MODE: no Minecraft check!)' : '')));
+  // (v12) the Discord bot runs inside this server (so it is online whenever the server is)
+  if (process.env.DISCORD_TOKEN || process.env.TOKEN) {
+    try { require('./bot.js').start({ keys: keysApi }); }
+    catch (e) { console.error('Discord bot could not start:', e && e.message); keysApi.ready(); }
+  }
 }
-module.exports = { server, roles };
+module.exports = { server, roles, keysApi };
