@@ -125,35 +125,46 @@ async function loadAll() {
   }
   const msgs = await channel.messages.fetch({ limit: 50 }).catch(() => null);
   const sorted = msgs ? [...msgs.values()].sort((a, b) => b.createdTimestamp - a.createdTimestamp) : [];
-  // 1) botun kendi yedeği
+  const read = async (att) => { try { return await (await fetch(att.url)).json(); } catch { return null; } };
+
+  // 1) botun kendi en yeni yedeği
+  let backup = null;
+  let backupTime = 0;
   for (const m of sorted) {
     if (m.author.id !== client.user.id) continue;
     const att = m.attachments.find((a) => a.name === BACKUP_NAME);
     if (!att) continue;
-    try {
-      const d = await (await fetch(att.url)).json();
-      applyData(d);
-      lastBackupMsgId = m.id;
-      console.log(`Yedek yüklendi (${new Date(d.savedAt || m.createdTimestamp).toLocaleString('tr-TR')}).`);
-      return;
-    } catch (e) {
-      console.log('Yedek okunamadı, bir önceki deneniyor:', e.message);
-    }
+    const d = await read(att);
+    if (!d) { console.log('Bir yedek okunamadı, bir önceki deneniyor.'); continue; }
+    backup = d;
+    backupTime = m.createdTimestamp;
+    lastBackupMsgId = m.id;
+    break;
   }
-  // 2) ilk kurulum: senin bilgisayarındaki eski dosyalar (kanala sürükleyip bırakman yeterli)
+
+  // 2) senin attığın eski dosyalar (levels.json, invites.json, settings.json): yedekten YENİYSE onlar kullanılır.
+  //    Not: Discord, bot etiketlenmeyen mesajlardaki dosyaları bota göstermez -> dosyaları atarken botu etiketle (@bot).
   const old = {};
   for (const m of sorted) {
+    if (m.author.id === client.user.id || m.createdTimestamp <= backupTime) continue;
     for (const att of m.attachments.values()) {
       const key = att.name === 'levels.json' ? 'levels' : att.name === 'invites.json' ? 'invites' : att.name === 'settings.json' ? 'settings' : null;
       if (!key || old[key]) continue;
-      try { old[key] = await (await fetch(att.url)).json(); } catch { /* bozuk dosya */ }
+      const d = await read(att);
+      if (d) old[key] = d;
     }
   }
-  applyData(old);
+
+  const merged = { ...(backup || {}), ...old };   // yedekteki key'ler her zaman korunur
+  applyData(merged);
   if (Object.keys(old).length) {
     console.log('Eski dosyalar yüklendi: ' + Object.keys(old).join(', '));
-    dirty = true;
-  } else console.log('Yedek bulunamadı: veriler boş başlıyor.');
+    dirty = true;   // hemen yeni bir yedek yap
+  } else if (backup) {
+    console.log(`Yedek yüklendi (${new Date(backup.savedAt || backupTime).toLocaleString('tr-TR')}).`);
+  } else {
+    console.log('Yedek bulunamadı: veriler boş başlıyor. (Eski dosyaları yedek kanalına atarken botu etiketle: @bot)');
+  }
 }
 
 // Değişen bir şey varsa yeni yedeği kanala atar ve eskisini siler.
@@ -982,7 +993,7 @@ async function handleAppClose(interaction) {
 }
 
 // ---------- HAZIR ----------
-client.once('ready', async () => {
+client.once('clientReady', async () => {
   console.log(`Çevrimiçi: ${client.user.tag}`);
   client.user.setActivity('lyriiccsFx', { type: ActivityType.Watching });
 
